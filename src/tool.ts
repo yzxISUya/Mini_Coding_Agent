@@ -1,6 +1,6 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
-import type OpenAI from 'openai';
+import type { ToolSpec } from './llm.ts';
 import { runShellCommand, type ShellCommandResult } from './shell.ts';
 import {
   isHighRiskCommand,
@@ -8,9 +8,8 @@ import {
   type ApprovalRequest,
 } from './approval.ts';
 
-export const toolDefinitions: OpenAI.Responses.FunctionTool[] = [
+export const toolDefinitions: ToolSpec[] = [
   {
-    type: 'function',
     name: 'list_dir',
     description: '列出指定目录下的文件和子目录（自动忽略 node_modules 和 .git）',
     parameters: {
@@ -23,10 +22,8 @@ export const toolDefinitions: OpenAI.Responses.FunctionTool[] = [
       },
       required: [],
     },
-    strict: false,
   },
   {
-    type: 'function',
     name: 'read_file',
     description: '读取文本文件内容（带行号），支持按行号范围分段读取',
     parameters: {
@@ -47,10 +44,8 @@ export const toolDefinitions: OpenAI.Responses.FunctionTool[] = [
       },
       required: ['filePath'],
     },
-    strict: false,
   },
   {
-    type: 'function',
     name: 'search_text',
     description: '在项目文件中递归搜索指定文本（不区分大小写），返回匹配的文件路径、行号和该行内容',
     parameters: {
@@ -67,10 +62,8 @@ export const toolDefinitions: OpenAI.Responses.FunctionTool[] = [
       },
       required: ['query'],
     },
-    strict: false,
   },
   {
-    type: 'function',
     name: 'write_file',
     description:
       '创建新文件或完整覆写已有文件（自动创建不存在的父目录）。仅用于新建文件或整文件重写；局部修改已有文件请优先使用 edit_file',
@@ -88,10 +81,9 @@ export const toolDefinitions: OpenAI.Responses.FunctionTool[] = [
       },
       required: ['filePath', 'content'],
     },
-    strict: false,
   },
   {
-    type: 'function',
+
     name: 'edit_file',
     description:
       '精准局部修改已有文件：用 newText 替换文件中唯一匹配的 oldText。修改前请先调用 read_file 确认上下文；若 oldText 不存在或匹配多处，会报错而不修改文件',
@@ -113,10 +105,8 @@ export const toolDefinitions: OpenAI.Responses.FunctionTool[] = [
       },
       required: ['filePath', 'oldText', 'newText'],
     },
-    strict: false,
   },
   {
-    type: 'function',
     name: 'run_command',
     description:
       '在项目工作区内执行一条终端命令（如 pnpm typecheck、git status 等），返回退出码及 stdout/stderr 输出',
@@ -138,7 +128,6 @@ export const toolDefinitions: OpenAI.Responses.FunctionTool[] = [
       },
       required: ['command'],
     },
-    strict: false,
   },
 ];
 

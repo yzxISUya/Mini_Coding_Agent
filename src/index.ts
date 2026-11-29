@@ -1,6 +1,6 @@
 import * as readline from 'node:readline/promises';
 import { stdin, stdout } from 'node:process';
-import OpenAI from 'openai';
+import { createLLMProvider, type ChatMessage } from './llm.ts';
 import { loadConfig} from './config.ts';
 import { runAgentTurn } from './agent.ts';
 import { createTerminalApprover } from './approval.ts';
@@ -14,22 +14,14 @@ const SYSTEM_PROMPT = [
   '4. 修改代码后可主动调用 run_command 运行验证命令（如 pnpm typecheck）；若用户拒绝了某次操作，尊重用户决定并询问下一步。',
 ].join('\n');
 
-const Config = loadConfig();
+const config = loadConfig();
+const provider = createLLMProvider(config);
 
-const apiKey = Config.apiKey;
-const baseURL = Config.baseURL;
-const model = Config.model;
-
-const client = new OpenAI({
-    apiKey,
-    baseURL,
-});
-
-const history: OpenAI.Responses.ResponseInputItem[] = [];
+const history: ChatMessage[] = [];
 const rl = readline.createInterface({ input: stdin, output: stdout });
 const confirm = createTerminalApprover(rl);
 
-console.log('对话已开始，输入 /exit 退出。');
+console.log(`对话已开始 [${provider.name}]，输入 /exit 退出。`);
 
 let isExiting = false;
 function handleExit(): void {
@@ -59,8 +51,7 @@ try {
 
     try {
       await runAgentTurn({
-        client,
-        model,
+        provider,
         instructions: SYSTEM_PROMPT,
         history,
         confirm,

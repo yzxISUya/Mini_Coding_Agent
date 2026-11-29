@@ -1,81 +1,66 @@
-import type OpenAI from 'openai';
 import { executeTool, toolDefinitions } from './tool.ts';
 import type { ApprovalHandler } from './approval.ts';
+import type { ChatMessage, LLMProvider, ToolResultItem } from './llm.ts';
 
 export interface RunAgentOptions {
-  readonly client: OpenAI;
-  readonly model: string;
+  readonly provider: LLMProvider;
   readonly instructions: string;
-  readonly history: OpenAI.Responses.ResponseInputItem[];
+  readonly history: ChatMessage[];
   readonly maxSteps?: number;
   readonly confirm?: ApprovalHandler;
 }
 
 export async function runAgentTurn(options: RunAgentOptions): Promise<void> {
-  const { client, model, instructions, history, maxSteps = 10, confirm } = options;
+  const { provider, instructions, history, maxSteps = 10, confirm } = options;
 
   for (let step = 1; step <= maxSteps; step++) {
-    const stream = await client.responses.create({
-      model,
-      instructions,
-      input: history,
-      tools: toolDefinitions, // 把工具菜单给模型
-      stream: true,
-      store: false,
-    });
-
-    let assistantText = '';
     let hasPrintedPrefix = false;
-    const functionCalls: OpenAI.Responses.ResponseFunctionToolCall[] = [];
 
-    for await (const event of stream) {
-      if (event.type === 'response.output_text.delta') {
+    const turn = await provider.streamTurn({
+      instructions,
+      history,
+      tools: toolDefinitions,
+      onTextDelta: (delta) => {
         if (!hasPrintedPrefix) {
           process.stdout.write('\nAI> ');
           hasPrintedPrefix = true;
         }
-        process.stdout.write(event.delta);
-        assistantText += event.delta;
-      } else if (
-        event.type === 'response.output_item.done' &&
-        event.item.type === 'function_call'
-      ) {
-        functionCalls.push(event.item);
-      }
-    }
+        process.stdout.write(delta);
+      },
+    });
 
     if (hasPrintedPrefix) {
       process.stdout.write('\n');
     }
 
-    if (assistantText) {
-      history.push({ role: 'assistant', content: assistantText });
+    if (turn.text || turn.toolCalls.length > 0) {
+      history.push({
+        role: 'assistant',
+        content: turn.text,
+        ...(turn.toolCalls.length > 0 ? { toolCalls: turn.toolCalls } : {}),
+      });
     }
 
     // 没有工具调用 → 本轮任务完成，退出 Agent Loop！
-    if (functionCalls.length === 0) {
+    if (turn.toolCalls.length === 0) {
       return;
     }
 
-    // 有工具调用 → 执行并成对写回 history，然后进入下一轮 loop
-    for (const call of functionCalls) {
-      history.push({
-        type: 'function_call',
-        call_id: call.call_id,
-        name: call.name,
-        arguments: call.arguments,
-      });
-
+    // 串行执行工具调用，并把结果打包成一条 tool 消息写回 history
+    const results: ToolResultItem[] = [];
+    for (const call of turn.toolCalls) {
       console.log(`\n[步骤 ${step} · 调用工具] ${call.name}(${call.arguments})`);
-      const result = await executeTool(call.name, call.arguments, confirm);
-      console.log(`[工具返回] 共 ${result.length} 字符`);
+      const output = await executeTool(call.name, call.arguments, confirm);
+      console.log(`[工具返回] 共 ${output.length} 字符`);
 
-      history.push({
-        type: 'function_call_output',
-        call_id: call.call_id,
-        output: result,
+      results.push({
+        callId: call.id,
+        name: call.name,
+        output,
       });
     }
+
+    history.push({ role: 'tool', results });
   }
 
   console.warn(`\n[警告] 已达到最大工具调用轮数 (${maxSteps})，自动停止。`);
