@@ -3,6 +3,7 @@ import { stdin, stdout } from 'node:process';
 import OpenAI from 'openai';
 import { loadConfig} from './config.ts';
 import { runAgentTurn } from './agent.ts';
+import { createTerminalApprover } from './approval.ts';
 
 const SYSTEM_PROMPT = [
   '你是一个运行在终端里的 Coding Agent，请用简洁清晰的中文回复。',
@@ -10,6 +11,7 @@ const SYSTEM_PROMPT = [
   '1. 回答项目问题或修改代码前，先用 list_dir、search_text、read_file 查看真实文件，不要凭空猜测。',
   '2. 局部修改已有文件时优先使用 edit_file；只有在新建文件或需要重写整个文件时才使用 write_file。',
   '3. 工具返回错误时（例如 oldText 未匹配或匹配多处），根据报错调整上下文并重试，不要直接放弃。',
+  '4. 修改代码后可主动调用 run_command 运行验证命令（如 pnpm typecheck）；若用户拒绝了某次操作，尊重用户决定并询问下一步。',
 ].join('\n');
 
 const Config = loadConfig();
@@ -25,6 +27,7 @@ const client = new OpenAI({
 
 const history: OpenAI.Responses.ResponseInputItem[] = [];
 const rl = readline.createInterface({ input: stdin, output: stdout });
+const confirm = createTerminalApprover(rl);
 
 console.log('对话已开始，输入 /exit 退出。');
 
@@ -60,6 +63,7 @@ try {
         model,
         instructions: SYSTEM_PROMPT,
         history,
+        confirm,
       });
     } catch (error: unknown) {
       // 整轮原子回滚，防止半截 function_call 污染上下文

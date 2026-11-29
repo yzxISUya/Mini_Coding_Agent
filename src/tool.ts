@@ -2,7 +2,11 @@ import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import type OpenAI from 'openai';
 import { runShellCommand, type ShellCommandResult } from './shell.ts';
-
+import {
+  isHighRiskCommand,
+  type ApprovalHandler,
+  type ApprovalRequest,
+} from './approval.ts';
 
 export const toolDefinitions: OpenAI.Responses.FunctionTool[] = [
   {
@@ -280,7 +284,11 @@ async function searchText(query: string, dirPath: string): Promise<string> {
   return matches.join('\n') + suffix;
 }
 
-async function writeFileContent(filePath: string, content: string): Promise<string> {
+async function writeFileContent(
+  filePath: string,
+  content: string,
+  confirm?: ApprovalHandler,
+): Promise<string> {
   const targetFile = resolveSafePath(filePath, 'write');
 
   let existed = true;
@@ -290,19 +298,31 @@ async function writeFileContent(filePath: string, content: string): Promise<stri
     existed = false;
   }
 
+  const lineCount = content === '' ? 0 : content.split(/\r?\n/).length;
+  const byteCount = Buffer.byteLength(content, 'utf-8');
+  const action = existed ? '覆写' : '创建';
+
+  const approved = await requestApproval(confirm, {
+    toolName: 'write_file',
+    summary: `${action}文件 ${filePath}`,
+    details: `  内容规模: ${lineCount} 行 / ${byteCount} 字节`,
+    highRisk: false,
+  });
+  if (!approved) {
+    return `用户拒绝执行 write_file (${filePath})。请停止此操作或询问用户意见。`;
+  }
+
   await fs.mkdir(path.dirname(targetFile), { recursive: true });
   await fs.writeFile(targetFile, content, 'utf-8');
 
-  const lineCount = content === '' ? 0 : content.split(/\r?\n/).length;
-  const byteCount = Buffer.byteLength(content, 'utf-8');
-  const action = existed ? '已覆写' : '已创建';
-  return `${action}文件: ${filePath}（共 ${lineCount} 行，${byteCount} 字节）`;
+  return `已${action}文件: ${filePath}（共 ${lineCount} 行，${byteCount} 字节）`;
 }
 
 async function editFileContent(
   filePath: string,
   oldText: string,
   newText: string,
+  confirm?: ApprovalHandler,
 ): Promise<string> {
   const targetFile = resolveSafePath(filePath, 'write');
   const rawContent = await fs.readFile(targetFile, 'utf-8');
@@ -345,13 +365,34 @@ async function editFileContent(
   const finalContent =
     eol === '\r\n' ? updatedNormalized.replaceAll('\n', '\r\n') : updatedNormalized;
 
-  await fs.writeFile(targetFile, finalContent, 'utf-8');
-
   // 计算行号与行数摘要返回给模型
   const startLine = normalizedContent.slice(0, firstIndex).split('\n').length;
   const oldLineCount = normalizedOld.split('\n').length;
   const newLineCount = normalizedNew === '' ? 0 : normalizedNew.split('\n').length;
+
+  const approved = await requestApproval(confirm, {
+    toolName: 'edit_file',
+    summary: `编辑文件 ${filePath}（第 ${startLine} 行起）`,
+    details: `  变更范围: 原 ${oldLineCount} 行 -> 新 ${newLineCount} 行`,
+    highRisk: false,
+  });
+  if (!approved) {
+    return `用户拒绝执行 edit_file (${filePath})。请停止此修改或询问用户意见。`;
+  }
+
+  await fs.writeFile(targetFile, finalContent, 'utf-8');
+
   return `已编辑文件: ${filePath}（从第 ${startLine} 行起，原 ${oldLineCount} 行替换为 ${newLineCount} 行）`;
+}
+
+async function requestApproval(
+  confirm: ApprovalHandler | undefined,
+  req: ApprovalRequest,
+): Promise<boolean> {
+  if (!confirm) {
+    return true;
+  }
+  return await confirm(req);
 }
 
 function formatShellResult(command: string, result: ShellCommandResult): string {
@@ -381,7 +422,11 @@ function formatShellResult(command: string, result: ShellCommandResult): string 
 }
 
 // 统一调度入口：解析参数、校验类型、捕获异常并返回字符串给模型
-export async function executeTool(name: string, rawArgs: string): Promise<string> {
+export async function executeTool(
+  name: string,
+  rawArgs: string,
+  confirm?: ApprovalHandler,
+): Promise<string> {
   let args: Record<string, unknown>;
   try {
     const parsed: unknown = JSON.parse(rawArgs || '{}');
@@ -434,7 +479,7 @@ export async function executeTool(name: string, rawArgs: string): Promise<string
       if (typeof content !== 'string') {
         return '工具参数错误：write_file 必须提供字符串类型的 content';
       }
-      return await writeFileContent(filePath.trim(), content);
+      return await writeFileContent(filePath.trim(), content, confirm);
     }
 
     if (name === 'edit_file') {
@@ -450,7 +495,7 @@ export async function executeTool(name: string, rawArgs: string): Promise<string
       if (typeof newText !== 'string') {
         return '工具参数错误：edit_file 必须提供字符串类型的 newText';
       }
-      return await editFileContent(filePath.trim(), oldText, newText);
+      return await editFileContent(filePath.trim(), oldText, newText, confirm);
     }
 
     if (name === 'run_command') {
@@ -468,8 +513,20 @@ export async function executeTool(name: string, rawArgs: string): Promise<string
           ? args['timeoutMs']
           : undefined;
 
-      const result = await runShellCommand(command.trim(), safeCwd, timeoutMs);
-      return formatShellResult(command.trim(), result);
+      const trimmedCommand = command.trim();
+      const highRisk = isHighRiskCommand(trimmedCommand);
+      const approved = await requestApproval(confirm, {
+        toolName: 'run_command',
+        summary: `执行命令: ${trimmedCommand}`,
+        details: `  工作目录: ${cwdInput}`,
+        highRisk,
+      });
+      if (!approved) {
+        return `用户拒绝执行命令: ${trimmedCommand}。请勿擅自重试，先向用户询问下一步方案。`;
+      }
+
+      const result = await runShellCommand(trimmedCommand, safeCwd, timeoutMs);
+      return formatShellResult(trimmedCommand, result);
     }
 
     return `未知工具：${name}`;

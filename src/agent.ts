@@ -1,5 +1,6 @@
 import type OpenAI from 'openai';
 import { executeTool, toolDefinitions } from './tool.ts';
+import type { ApprovalHandler } from './approval.ts';
 
 export interface RunAgentOptions {
   readonly client: OpenAI;
@@ -7,10 +8,11 @@ export interface RunAgentOptions {
   readonly instructions: string;
   readonly history: OpenAI.Responses.ResponseInputItem[];
   readonly maxSteps?: number;
+  readonly confirm?: ApprovalHandler;
 }
 
 export async function runAgentTurn(options: RunAgentOptions): Promise<void> {
-  const { client, model, instructions, history, maxSteps = 10 } = options;
+  const { client, model, instructions, history, maxSteps = 10, confirm } = options;
 
   for (let step = 1; step <= maxSteps; step++) {
     const stream = await client.responses.create({
@@ -65,7 +67,7 @@ export async function runAgentTurn(options: RunAgentOptions): Promise<void> {
       });
 
       console.log(`\n[步骤 ${step} · 调用工具] ${call.name}(${call.arguments})`);
-      const result = await executeTool(call.name, call.arguments);
+      const result = await executeTool(call.name, call.arguments, confirm);
       console.log(`[工具返回] 共 ${result.length} 字符`);
 
       history.push({
