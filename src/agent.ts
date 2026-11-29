@@ -1,6 +1,6 @@
 import { executeTool, toolDefinitions } from './tool.ts';
 import type { ApprovalHandler } from './approval.ts';
-import type { ChatMessage, LLMProvider, ToolResultItem } from './llm.ts';
+import type { ChatMessage, LLMProvider, StreamTurnResult, ToolResultItem } from './llm.ts';
 
 export interface RunAgentOptions {
   readonly provider: LLMProvider;
@@ -14,20 +14,39 @@ export async function runAgentTurn(options: RunAgentOptions): Promise<void> {
   const { provider, instructions, history, maxSteps = 10, confirm } = options;
 
   for (let step = 1; step <= maxSteps; step++) {
+    let inThinkingBlock = false;
     let hasPrintedPrefix = false;
 
-    const turn = await provider.streamTurn({
-      instructions,
-      history,
-      tools: toolDefinitions,
-      onTextDelta: (delta) => {
-        if (!hasPrintedPrefix) {
-          process.stdout.write('\nAI> ');
-          hasPrintedPrefix = true;
-        }
-        process.stdout.write(delta);
-      },
-    });
+    let turn: StreamTurnResult;
+    try {
+      turn = await provider.streamTurn({
+        instructions,
+        history,
+        tools: toolDefinitions,
+        onThinkingDelta: (delta) => {
+          if (!inThinkingBlock) {
+            process.stdout.write('\n\x1b[2m[思考]\n');
+            inThinkingBlock = true;
+          }
+          process.stdout.write(delta);
+        },
+        onTextDelta: (delta) => {
+          if (inThinkingBlock) {
+            process.stdout.write('\x1b[0m\n');
+            inThinkingBlock = false;
+          }
+          if (!hasPrintedPrefix) {
+            process.stdout.write('\nAI> ');
+            hasPrintedPrefix = true;
+          }
+          process.stdout.write(delta);
+        },
+      });
+    } finally {
+      if (inThinkingBlock) {
+        process.stdout.write('\x1b[0m\n');
+      }
+    }
 
     if (hasPrintedPrefix) {
       process.stdout.write('\n');

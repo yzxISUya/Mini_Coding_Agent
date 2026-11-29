@@ -43,6 +43,7 @@ export interface StreamTurnParams {
   readonly history: readonly ChatMessage[];
   readonly tools: readonly ToolSpec[];
   readonly onTextDelta: (delta: string) => void;
+  readonly onThinkingDelta?: (delta: string) => void;
 }
 
 export interface StreamTurnResult {
@@ -191,7 +192,13 @@ function createGeminiProvider(config: AppConfig): LLMProvider {
 
   return {
     name: `gemini:${config.model}`,
-    async streamTurn({ instructions, history, tools, onTextDelta }): Promise<StreamTurnResult> {
+    async streamTurn({
+      instructions,
+      history,
+      tools,
+      onTextDelta,
+      onThinkingDelta,
+    }): Promise<StreamTurnResult> {
       const functionDeclarations: FunctionDeclaration[] = tools.map((t) => ({
         name: t.name,
         description: t.description,
@@ -204,6 +211,9 @@ function createGeminiProvider(config: AppConfig): LLMProvider {
         config: {
           systemInstruction: instructions,
           tools: [{ functionDeclarations }],
+          thinkingConfig: {
+            includeThoughts: true,
+          },
         },
       });
 
@@ -214,7 +224,9 @@ function createGeminiProvider(config: AppConfig): LLMProvider {
         const parts = chunk.candidates?.[0]?.content?.parts ?? [];
         for (const part of parts) {
           if (part.thought) {
-            // 思考片段暂不混入正文，Day 6 可单独折叠展示
+            if (part.text) {
+              onThinkingDelta?.(part.text);
+            }
             continue;
           }
           if (part.text) {
