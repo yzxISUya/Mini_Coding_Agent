@@ -1,6 +1,8 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import type OpenAI from 'openai';
+import { runShellCommand, type ShellCommandResult } from './shell.ts';
+
 
 export const toolDefinitions: OpenAI.Responses.FunctionTool[] = [
   {
@@ -106,6 +108,31 @@ export const toolDefinitions: OpenAI.Responses.FunctionTool[] = [
         },
       },
       required: ['filePath', 'oldText', 'newText'],
+    },
+    strict: false,
+  },
+  {
+    type: 'function',
+    name: 'run_command',
+    description:
+      '在项目工作区内执行一条终端命令（如 pnpm typecheck、git status 等），返回退出码及 stdout/stderr 输出',
+    parameters: {
+      type: 'object',
+      properties: {
+        command: {
+          type: 'string',
+          description: '要执行的 Shell 命令字符串',
+        },
+        cwd: {
+          type: 'string',
+          description: '命令执行目录（相对项目根目录），不传默认 "."',
+        },
+        timeoutMs: {
+          type: 'number',
+          description: '超时时间（毫秒），默认 30000，最大 120000',
+        },
+      },
+      required: ['command'],
     },
     strict: false,
   },
@@ -327,6 +354,32 @@ async function editFileContent(
   return `已编辑文件: ${filePath}（从第 ${startLine} 行起，原 ${oldLineCount} 行替换为 ${newLineCount} 行）`;
 }
 
+function formatShellResult(command: string, result: ShellCommandResult): string {
+  const parts: string[] = [];
+  if (result.timedOut) {
+    parts.push(`命令执行超时并已强制终止: ${command}`);
+  } else {
+    parts.push(`命令: ${command}`);
+    parts.push(
+      `退出码: ${result.exitCode ?? 'null'}${result.signal ? ` (信号: ${result.signal})` : ''}`,
+    );
+  }
+
+  if (result.stdout.trim()) {
+    parts.push(`--- stdout ---\n${result.stdout.trimEnd()}`);
+  }
+  if (result.stderr.trim()) {
+    parts.push(`--- stderr ---\n${result.stderr.trimEnd()}`);
+  }
+  if (!result.stdout.trim() && !result.stderr.trim()) {
+    parts.push('(无输出)');
+  }
+  if (result.truncated) {
+    parts.push('... (输出过长已截断，请使用更精确的命令或过滤参数)');
+  }
+  return parts.join('\n');
+}
+
 // 统一调度入口：解析参数、校验类型、捕获异常并返回字符串给模型
 export async function executeTool(name: string, rawArgs: string): Promise<string> {
   let args: Record<string, unknown>;
@@ -398,6 +451,25 @@ export async function executeTool(name: string, rawArgs: string): Promise<string
         return '工具参数错误：edit_file 必须提供字符串类型的 newText';
       }
       return await editFileContent(filePath.trim(), oldText, newText);
+    }
+
+    if (name === 'run_command') {
+      const command = args['command'];
+      if (typeof command !== 'string' || !command.trim()) {
+        return '工具参数错误：run_command 必须提供非空字符串 command';
+      }
+      const cwdInput =
+        typeof args['cwd'] === 'string' && args['cwd'].trim()
+          ? args['cwd'].trim()
+          : '.';
+      const safeCwd = resolveSafePath(cwdInput, 'read');
+      const timeoutMs =
+        typeof args['timeoutMs'] === 'number' && Number.isFinite(args['timeoutMs'])
+          ? args['timeoutMs']
+          : undefined;
+
+      const result = await runShellCommand(command.trim(), safeCwd, timeoutMs);
+      return formatShellResult(command.trim(), result);
     }
 
     return `未知工具：${name}`;
