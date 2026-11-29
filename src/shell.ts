@@ -12,7 +12,7 @@ export interface ShellCommandResult {
 const DEFAULT_TIMEOUT_MS = 30_000;
 const MIN_TIMEOUT_MS = 1_000;
 const MAX_TIMEOUT_MS = 120_000;
-const MAX_CAPTURE_CHARS = 12_000;
+const MAX_CAPTURE_CHARS = 64_000;
 
 function killProcessTree(pid: number): void {
   if (process.platform === 'win32') {

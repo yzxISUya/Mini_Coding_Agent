@@ -7,6 +7,7 @@ import {
   type ApprovalHandler,
   type ApprovalRequest,
 } from './approval.ts';
+import { truncateHeadTail } from './context.ts';
 
 export const toolDefinitions: ToolSpec[] = [
   {
@@ -131,8 +132,9 @@ export const toolDefinitions: ToolSpec[] = [
   },
 ];
 
-const WORKSPACE_ROOT = path.resolve(process.cwd());
+const MAX_TOOL_OUTPUT_CHARS = 8_000;
 
+const WORKSPACE_ROOT = path.resolve(process.cwd());
 const IGNORED_DIRS = new Set(['node_modules', '.git']);
 
 function isSecretSegment(segment: string): boolean {
@@ -411,6 +413,104 @@ function formatShellResult(command: string, result: ShellCommandResult): string 
 }
 
 // 统一调度入口：解析参数、校验类型、捕获异常并返回字符串给模型
+
+async function dispatchTool(
+  name: string,
+  args: Record<string, unknown>,
+  confirm?: ApprovalHandler,
+): Promise<string> {
+  if (name === 'list_dir') {
+    const dirPath =
+      typeof args['dirPath'] === 'string' && args['dirPath'].trim()
+        ? args['dirPath'].trim()
+        : '.';
+    return await listDir(dirPath);
+  }
+
+  if (name === 'read_file') {
+    const filePath = args['filePath'];
+    if (typeof filePath !== 'string' || !filePath.trim()) {
+      return '工具参数错误：read_file 必须提供非空字符串 filePath';
+    }
+    const startLine = typeof args['startLine'] === 'number' ? args['startLine'] : undefined;
+    const endLine = typeof args['endLine'] === 'number' ? args['endLine'] : undefined;
+    return await readFileWithLines(filePath.trim(), startLine, endLine);
+  }
+
+  if (name === 'search_text') {
+    const query = args['query'];
+    if (typeof query !== 'string' || !query.trim()) {
+      return '工具参数错误：search_text 必须提供非空字符串 query';
+    }
+    const dirPath =
+      typeof args['dirPath'] === 'string' && args['dirPath'].trim()
+        ? args['dirPath'].trim()
+        : '.';
+    return await searchText(query.trim(), dirPath);
+  }
+
+  if (name === 'write_file') {
+    const filePath = args['filePath'];
+    if (typeof filePath !== 'string' || !filePath.trim()) {
+      return '工具参数错误：write_file 必须提供非空字符串 filePath';
+    }
+    const content = args['content'];
+    if (typeof content !== 'string') {
+      return '工具参数错误：write_file 必须提供字符串类型的 content';
+    }
+    return await writeFileContent(filePath.trim(), content, confirm);
+  }
+
+  if (name === 'edit_file') {
+    const filePath = args['filePath'];
+    if (typeof filePath !== 'string' || !filePath.trim()) {
+      return '工具参数错误：edit_file 必须提供非空字符串 filePath';
+    }
+    const oldText = args['oldText'];
+    if (typeof oldText !== 'string' || oldText.length === 0) {
+      return '工具参数错误：edit_file 必须提供非空字符串 oldText';
+    }
+    const newText = args['newText'];
+    if (typeof newText !== 'string') {
+      return '工具参数错误：edit_file 必须提供字符串类型的 newText';
+    }
+    return await editFileContent(filePath.trim(), oldText, newText, confirm);
+  }
+
+  if (name === 'run_command') {
+    const command = args['command'];
+    if (typeof command !== 'string' || !command.trim()) {
+      return '工具参数错误：run_command 必须提供非空字符串 command';
+    }
+    const cwdInput =
+      typeof args['cwd'] === 'string' && args['cwd'].trim()
+        ? args['cwd'].trim()
+        : '.';
+    const safeCwd = resolveSafePath(cwdInput, 'read');
+    const timeoutMs =
+      typeof args['timeoutMs'] === 'number' && Number.isFinite(args['timeoutMs'])
+        ? args['timeoutMs']
+        : undefined;
+
+    const trimmedCommand = command.trim();
+    const highRisk = isHighRiskCommand(trimmedCommand);
+    const approved = await requestApproval(confirm, {
+      toolName: 'run_command',
+      summary: `执行命令: ${trimmedCommand}`,
+      details: `  工作目录: ${cwdInput}`,
+      highRisk,
+    });
+    if (!approved) {
+      return `用户拒绝执行命令: ${trimmedCommand}。请勿擅自重试，先向用户询问下一步方案。`;
+    }
+
+    const result = await runShellCommand(trimmedCommand, safeCwd, timeoutMs);
+    return formatShellResult(trimmedCommand, result);
+  }
+
+  return `未知工具：${name}`;  
+}
+
 export async function executeTool(
   name: string,
   rawArgs: string,
@@ -429,96 +529,8 @@ export async function executeTool(
   }
 
   try {
-    if (name === 'list_dir') {
-      const dirPath =
-        typeof args['dirPath'] === 'string' && args['dirPath'].trim()
-          ? args['dirPath'].trim()
-          : '.';
-      return await listDir(dirPath);
-    }
-
-    if (name === 'read_file') {
-      const filePath = args['filePath'];
-      if (typeof filePath !== 'string' || !filePath.trim()) {
-        return '工具参数错误：read_file 必须提供非空字符串 filePath';
-      }
-      const startLine = typeof args['startLine'] === 'number' ? args['startLine'] : undefined;
-      const endLine = typeof args['endLine'] === 'number' ? args['endLine'] : undefined;
-      return await readFileWithLines(filePath.trim(), startLine, endLine);
-    }
-
-    if (name === 'search_text') {
-      const query = args['query'];
-      if (typeof query !== 'string' || !query.trim()) {
-        return '工具参数错误：search_text 必须提供非空字符串 query';
-      }
-      const dirPath =
-        typeof args['dirPath'] === 'string' && args['dirPath'].trim()
-          ? args['dirPath'].trim()
-          : '.';
-      return await searchText(query.trim(), dirPath);
-    }
-
-    if (name === 'write_file') {
-      const filePath = args['filePath'];
-      if (typeof filePath !== 'string' || !filePath.trim()) {
-        return '工具参数错误：write_file 必须提供非空字符串 filePath';
-      }
-      const content = args['content'];
-      if (typeof content !== 'string') {
-        return '工具参数错误：write_file 必须提供字符串类型的 content';
-      }
-      return await writeFileContent(filePath.trim(), content, confirm);
-    }
-
-    if (name === 'edit_file') {
-      const filePath = args['filePath'];
-      if (typeof filePath !== 'string' || !filePath.trim()) {
-        return '工具参数错误：edit_file 必须提供非空字符串 filePath';
-      }
-      const oldText = args['oldText'];
-      if (typeof oldText !== 'string' || oldText.length === 0) {
-        return '工具参数错误：edit_file 必须提供非空字符串 oldText';
-      }
-      const newText = args['newText'];
-      if (typeof newText !== 'string') {
-        return '工具参数错误：edit_file 必须提供字符串类型的 newText';
-      }
-      return await editFileContent(filePath.trim(), oldText, newText, confirm);
-    }
-
-    if (name === 'run_command') {
-      const command = args['command'];
-      if (typeof command !== 'string' || !command.trim()) {
-        return '工具参数错误：run_command 必须提供非空字符串 command';
-      }
-      const cwdInput =
-        typeof args['cwd'] === 'string' && args['cwd'].trim()
-          ? args['cwd'].trim()
-          : '.';
-      const safeCwd = resolveSafePath(cwdInput, 'read');
-      const timeoutMs =
-        typeof args['timeoutMs'] === 'number' && Number.isFinite(args['timeoutMs'])
-          ? args['timeoutMs']
-          : undefined;
-
-      const trimmedCommand = command.trim();
-      const highRisk = isHighRiskCommand(trimmedCommand);
-      const approved = await requestApproval(confirm, {
-        toolName: 'run_command',
-        summary: `执行命令: ${trimmedCommand}`,
-        details: `  工作目录: ${cwdInput}`,
-        highRisk,
-      });
-      if (!approved) {
-        return `用户拒绝执行命令: ${trimmedCommand}。请勿擅自重试，先向用户询问下一步方案。`;
-      }
-
-      const result = await runShellCommand(trimmedCommand, safeCwd, timeoutMs);
-      return formatShellResult(trimmedCommand, result);
-    }
-
-    return `未知工具：${name}`;
+    const output = await dispatchTool(name, args, confirm);
+    return truncateHeadTail(output, MAX_TOOL_OUTPUT_CHARS);
   } catch (error: unknown) {
     const msg = error instanceof Error ? error.message : String(error);
     return `工具执行失败：${msg}`;
