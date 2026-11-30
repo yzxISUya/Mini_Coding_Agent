@@ -1,5 +1,6 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
+import type { ChatMessage } from './llm.ts';
 
 const RULE_FILE_CANDIDATES = ['AGENTS.md', 'CLAUDE.md'] as const;
 const MAX_RULE_FILE_CHARS = 8_000;
@@ -93,5 +94,201 @@ export async function buildSystemPrompt(
   return {
     prompt: sections.join('\n\n'),
     loadedRuleFile: rules ? rules.fileName : null,
+  };
+}
+
+export interface CompactHistoryOptions {
+  readonly maxChars?: number;
+  readonly keepRecentToolMessages?: number;
+  readonly maskedToolThresholdChars?: number; // 单条工具输出超过多少字符才值得被折叠
+}
+
+export interface CompactHistoryResult {
+  readonly messages: ChatMessage[];
+  readonly originalChars: number;
+  readonly finalChars: number;
+  readonly maskedToolCount: number;
+  readonly droppedUnitCount: number;
+}
+
+const DEFAULT_MAX_HISTORY_CHARS = 60_000;
+const DEFAULT_KEEP_RECENT_TOOL_MESSAGES = 4;
+const DEFAULT_MASKED_TOOL_THRESHOLD = 200;
+
+function estimateMessageChars(msg: ChatMessage): number {
+  if (msg.role === 'user') {
+    return msg.content.length;
+  }
+  if (msg.role === 'assistant') {
+    let total = msg.content.length;
+    for (const call of msg.toolCalls ?? []) {
+      total += call.name.length + call.arguments.length;
+    }
+    return total;
+  }
+  let total = 0;
+  for (const res of msg.results) {
+    total += res.name.length + res.output.length;
+  }
+  return total;
+}
+
+function estimateTotalChars(messages: readonly ChatMessage[]): number {
+  let total = 0;
+  for (const msg of messages) {
+    total += estimateMessageChars(msg);
+  }
+  return total;
+}
+
+/**
+ * 将消息列表分组为不可拆分的原子单元：
+ * assistant(含 toolCalls) 与紧随其后的 tool 必须绑成一个单元，严禁拆散。
+ */
+function groupIntoAtomicUnits(messages: readonly ChatMessage[]): ChatMessage[][] {
+  const units: ChatMessage[][] = [];
+  for (let i = 0; i < messages.length; i++) {
+    const current = messages[i];
+    if (!current) continue;
+
+    if (
+      current.role === 'assistant' &&
+      current.toolCalls &&
+      current.toolCalls.length > 0
+    ) {
+      const next = messages[i + 1];
+      if (next && next.role === 'tool') {
+        units.push([current, next]);
+        i++; // 跳过已配对的 tool 消息
+        continue;
+      }
+    }
+    units.push([current]);
+  }
+  return units;
+}
+
+/**
+ * 两阶段上下文压缩（纯函数，不修改原 history）：
+ * 1. 保留最近 N 条 tool 输出完整，折叠更早的超长工具结果；
+ * 2. 若仍超预算，按原子单元淘汰旧上下文，始终保留最新 user 提问与合法消息配对。
+ */
+export function compactHistory(
+  history: readonly ChatMessage[],
+  options: CompactHistoryOptions = {},
+): CompactHistoryResult {
+  const maxChars = options.maxChars ?? DEFAULT_MAX_HISTORY_CHARS;
+  const keepRecentTools =
+    options.keepRecentToolMessages ?? DEFAULT_KEEP_RECENT_TOOL_MESSAGES;
+  const maskThreshold =
+    options.maskedToolThresholdChars ?? DEFAULT_MASKED_TOOL_THRESHOLD;
+
+  const originalChars = estimateTotalChars(history);
+  if (originalChars <= maxChars) {
+    return {
+      messages: [...history],
+      originalChars,
+      finalChars: originalChars,
+      maskedToolCount: 0,
+      droppedUnitCount: 0,
+    };
+  }
+
+  // 第一阶段：Observation Masking（折叠非近期的旧工具输出）
+  const toolIndices: number[] = [];
+  for (let i = 0; i < history.length; i++) {
+    if (history[i]?.role === 'tool') {
+      toolIndices.push(i);
+    }
+  }
+  const protectedToolIndices = new Set(
+    keepRecentTools > 0 ? toolIndices.slice(-keepRecentTools) : [],
+  );
+
+  let maskedToolCount = 0;
+  const masked: ChatMessage[] = history.map((msg, idx) => {
+    if (msg.role !== 'tool' || protectedToolIndices.has(idx)) {
+      return msg;
+    }
+    let changed = false;
+    const newResults = msg.results.map((r) => {
+      if (r.output.length <= maskThreshold) {
+        return r;
+      }
+      changed = true;
+      maskedToolCount++;
+      return {
+        callId: r.callId,
+        name: r.name,
+        output: `[历史工具输出已折叠: ${r.name} 原长 ${r.output.length} 字符，如需详情请重新调用]`,
+      };
+    });
+    return changed ? { role: 'tool', results: newResults } : msg;
+  });
+
+  let currentChars = estimateTotalChars(masked);
+  if (currentChars <= maxChars) {
+    return {
+      messages: masked,
+      originalChars,
+      finalChars: currentChars,
+      maskedToolCount,
+      droppedUnitCount: 0,
+    };
+  }
+
+  // 第二阶段：按原子单元淘汰最老内容
+  const units = groupIntoAtomicUnits(masked);
+  const unitChars = units.map((u) => estimateTotalChars(u));
+
+  // 找到最新一条 user 消息作为任务锚点，绝不丢失
+  let lastUserUnitIdx = -1;
+  for (let i = units.length - 1; i >= 0; i--) {
+    if (units[i]?.[0]?.role === 'user') {
+      lastUserUnitIdx = i;
+      break;
+    }
+  }
+
+  const dropped = new Set<number>();
+
+  // 2a. 先淘汰当前任务之前的旧回合单元
+  for (let i = 0; i < lastUserUnitIdx && currentChars > maxChars; i++) {
+    dropped.add(i);
+    currentChars -= unitChars[i] ?? 0;
+  }
+
+  // 确保淘汰后开头不是孤立的 assistant/tool，顺延对齐到下一个 user 单元
+  if (lastUserUnitIdx > 0) {
+    for (let i = 0; i < lastUserUnitIdx; i++) {
+      if (dropped.has(i)) continue;
+      if (units[i]?.[0]?.role === 'user') break;
+      dropped.add(i);
+      currentChars -= unitChars[i] ?? 0;
+    }
+  }
+
+  // 2b. 若单轮长任务本身仍超预算，钉住最新 user，淘汰其后最老的工具步骤（至少保留最后一个单元）
+  const startOfCurrentTurn = Math.max(0, lastUserUnitIdx + 1);
+  for (let i = startOfCurrentTurn; i < units.length - 1 && currentChars > maxChars; i++) {
+    dropped.add(i);
+    currentChars -= unitChars[i] ?? 0;
+  }
+
+  const finalMessages: ChatMessage[] = [];
+  for (let i = 0; i < units.length; i++) {
+    if (dropped.has(i)) continue;
+    const unit = units[i];
+    if (unit) {
+      finalMessages.push(...unit);
+    }
+  }
+
+  return {
+    messages: finalMessages,
+    originalChars,
+    finalChars: estimateTotalChars(finalMessages),
+    maskedToolCount,
+    droppedUnitCount: dropped.size,
   };
 }

@@ -1,6 +1,7 @@
 import { executeTool, toolDefinitions } from './tool.ts';
 import type { ApprovalHandler } from './approval.ts';
 import type { ChatMessage, LLMProvider, StreamTurnResult, ToolResultItem } from './llm.ts';
+import { compactHistory } from './context.ts';
 
 export interface RunAgentOptions {
   readonly provider: LLMProvider;
@@ -8,12 +9,23 @@ export interface RunAgentOptions {
   readonly history: ChatMessage[];
   readonly maxSteps?: number;
   readonly confirm?: ApprovalHandler;
+  readonly maxHistoryChars?: number;
 }
 
 export async function runAgentTurn(options: RunAgentOptions): Promise<void> {
-  const { provider, instructions, history, maxSteps = 10, confirm } = options;
+  const { provider, instructions, history, maxSteps = 20, maxHistoryChars, confirm } = options;
 
   for (let step = 1; step <= maxSteps; step++) {
+    const compacted = compactHistory(
+      history,
+      maxHistoryChars !== undefined ? { maxChars: maxHistoryChars } : undefined,
+    );
+    if (compacted.maskedToolCount > 0 || compacted.droppedUnitCount > 0) {
+      console.log(
+        `\n[上下文压缩] ${compacted.originalChars} -> ${compacted.finalChars} 字符（折叠 ${compacted.maskedToolCount} 条旧工具输出，裁剪 ${compacted.droppedUnitCount} 个旧单元）`,
+      );
+    }
+
     let inThinkingBlock = false;
     let hasPrintedPrefix = false;
 
@@ -21,7 +33,7 @@ export async function runAgentTurn(options: RunAgentOptions): Promise<void> {
     try {
       turn = await provider.streamTurn({
         instructions,
-        history,
+        history: compacted.messages,
         tools: toolDefinitions,
         onThinkingDelta: (delta) => {
           if (!inThinkingBlock) {
