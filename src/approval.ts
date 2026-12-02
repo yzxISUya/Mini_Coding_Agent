@@ -1,4 +1,5 @@
 import type * as readline from 'node:readline/promises';
+import { ui } from './ui.ts';
 
 export type ApprovalToolName = 'write_file' | 'edit_file' | 'run_command';
 
@@ -33,13 +34,13 @@ export function createTerminalApprover(rl: readline.Interface): ApprovalHandler 
 
   return async (req: ApprovalRequest): Promise<boolean> => {
     if (!req.highRisk && autoApprovedTools.has(req.toolName)) {
-      console.log(`[自动放行 · ${req.toolName}] ${req.summary}`);
+      console.log(ui.dim(`[自动放行 · ${req.toolName}] ${req.summary}`));
       return true;
     }
 
     const header = req.highRisk
-      ? `\n[⚠️ 高危操作确认 · ${req.toolName}] ${req.summary}`
-      : `\n[操作确认 · ${req.toolName}] ${req.summary}`;
+      ? ui.red(ui.bold(`\n[⚠️ 高危操作确认 · ${req.toolName}] ${req.summary}`))
+      : ui.yellow(ui.bold(`\n[操作确认 · ${req.toolName}] ${req.summary}`));
     console.log(header);
     if (req.details) {
       console.log(req.details);
@@ -53,7 +54,7 @@ export function createTerminalApprover(rl: readline.Interface): ApprovalHandler 
       const answer = (await rl.question(prompt)).trim().toLowerCase();
 
       if (answer === '' || answer === 'n' || answer === 'no') {
-        console.log('[已拒绝]');
+        console.log(ui.red('[已拒绝]'));
         return false;
       }
       if (answer === 'y' || answer === 'yes') {
@@ -61,7 +62,7 @@ export function createTerminalApprover(rl: readline.Interface): ApprovalHandler 
       }
       if (!req.highRisk && (answer === 'a' || answer === 'always')) {
         autoApprovedTools.add(req.toolName);
-        console.log(`[已批准，本会话后续 ${req.toolName} 将自动放行]`);
+        console.log(ui.green(`[已批准，本会话后续 ${req.toolName} 将自动放行]`));
         return true;
       }
 

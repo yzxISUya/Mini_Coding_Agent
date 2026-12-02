@@ -2,6 +2,7 @@ import { executeTool, toolDefinitions } from './tool.ts';
 import type { ApprovalHandler } from './approval.ts';
 import type { ChatMessage, LLMProvider, StreamTurnResult, ToolResultItem } from './llm.ts';
 import { compactHistory } from './context.ts';
+import { formatToolArgsPreview, ui } from './ui.ts';
 
 export interface RunAgentOptions {
   readonly provider: LLMProvider;
@@ -22,7 +23,7 @@ export async function runAgentTurn(options: RunAgentOptions): Promise<void> {
     );
     if (compacted.maskedToolCount > 0 || compacted.droppedUnitCount > 0) {
       console.log(
-        `\n[上下文压缩] ${compacted.originalChars} -> ${compacted.finalChars} 字符（折叠 ${compacted.maskedToolCount} 条旧工具输出，裁剪 ${compacted.droppedUnitCount} 个旧单元）`,
+        ui.dim(`\n[上下文压缩] ${compacted.originalChars} -> ${compacted.finalChars} 字符（折叠 ${compacted.maskedToolCount} 条旧工具输出，裁剪 ${compacted.droppedUnitCount} 个旧单元）`),
       );
     }
 
@@ -37,18 +38,18 @@ export async function runAgentTurn(options: RunAgentOptions): Promise<void> {
         tools: toolDefinitions,
         onThinkingDelta: (delta) => {
           if (!inThinkingBlock) {
-            process.stdout.write('\n\x1b[2m[思考]\n');
+            process.stdout.write(ui.thinkingStart());
             inThinkingBlock = true;
           }
           process.stdout.write(delta);
         },
         onTextDelta: (delta) => {
           if (inThinkingBlock) {
-            process.stdout.write('\x1b[0m\n');
+            process.stdout.write(ui.thinkingEnd());
             inThinkingBlock = false;
           }
           if (!hasPrintedPrefix) {
-            process.stdout.write('\nAI> ');
+            process.stdout.write(ui.green('\nAI> '));
             hasPrintedPrefix = true;
           }
           process.stdout.write(delta);
@@ -80,9 +81,11 @@ export async function runAgentTurn(options: RunAgentOptions): Promise<void> {
     // 串行执行工具调用，并把结果打包成一条 tool 消息写回 history
     const results: ToolResultItem[] = [];
     for (const call of turn.toolCalls) {
-      console.log(`\n[步骤 ${step} · 调用工具] ${call.name}(${call.arguments})`);
+      console.log(
+        ui.cyan(`\n[步骤 ${step} · 调用工具] ${call.name}(${formatToolArgsPreview(call.arguments)})`),
+      );
       const output = await executeTool(call.name, call.arguments, confirm);
-      console.log(`[工具返回] 共 ${output.length} 字符`);
+      console.log(ui.dim(`[工具返回] 共 ${output.length} 字符`));
 
       results.push({
         callId: call.id,
@@ -94,5 +97,5 @@ export async function runAgentTurn(options: RunAgentOptions): Promise<void> {
     history.push({ role: 'tool', results });
   }
 
-  console.warn(`\n[警告] 已达到最大工具调用轮数 (${maxSteps})，自动停止。`);
+  console.warn(ui.yellow(`\n[警告] 已达到最大工具调用轮数 (${maxSteps})，自动停止。`));
 }

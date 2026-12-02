@@ -8,6 +8,7 @@ import {
   type ApprovalRequest,
 } from './approval.ts';
 import { truncateHeadTail } from './context.ts';
+import { formatDiffPreview } from './ui.ts';
 
 export const toolDefinitions: ToolSpec[] = [
   {
@@ -282,21 +283,22 @@ async function writeFileContent(
 ): Promise<string> {
   const targetFile = resolveSafePath(filePath, 'write');
 
-  let existed = true;
+  let previousContent: string | null = null;
   try {
-    await fs.access(targetFile);
+    previousContent = await fs.readFile(targetFile, 'utf-8');
   } catch {
-    existed = false;
+    previousContent = null;
   }
 
   const lineCount = content === '' ? 0 : content.split(/\r?\n/).length;
   const byteCount = Buffer.byteLength(content, 'utf-8');
-  const action = existed ? '覆写' : '创建';
+  const action = previousContent !== null ? '覆写' : '创建';
+  const diffPreview = formatDiffPreview(previousContent ?? '', content, 1);
 
   const approved = await requestApproval(confirm, {
     toolName: 'write_file',
     summary: `${action}文件 ${filePath}`,
-    details: `  内容规模: ${lineCount} 行 / ${byteCount} 字节`,
+    details: `  内容规模: ${lineCount} 行 / ${byteCount} 字节\n${diffPreview}`,
     highRisk: false,
   });
   if (!approved) {
@@ -361,10 +363,12 @@ async function editFileContent(
   const oldLineCount = normalizedOld.split('\n').length;
   const newLineCount = normalizedNew === '' ? 0 : normalizedNew.split('\n').length;
 
+  const diffPreview = formatDiffPreview(normalizedOld, normalizedNew, startLine);
+
   const approved = await requestApproval(confirm, {
     toolName: 'edit_file',
     summary: `编辑文件 ${filePath}（第 ${startLine} 行起）`,
-    details: `  变更范围: 原 ${oldLineCount} 行 -> 新 ${newLineCount} 行`,
+    details: `  变更范围: 原 ${oldLineCount} 行 -> 新 ${newLineCount} 行\n${diffPreview}`,
     highRisk: false,
   });
   if (!approved) {
