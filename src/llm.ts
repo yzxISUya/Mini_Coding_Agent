@@ -6,6 +6,7 @@ import {
   type Part,
 } from '@google/genai';
 import type { AppConfig } from './config.ts';
+import { createAbortError } from './retry.ts';
 
 export interface ToolSpec {
   readonly name: string;
@@ -44,6 +45,7 @@ export interface StreamTurnParams {
   readonly tools: readonly ToolSpec[];
   readonly onTextDelta: (delta: string) => void;
   readonly onThinkingDelta?: (delta: string) => void;
+  readonly signal?: AbortSignal;
 }
 
 export interface StreamTurnResult {
@@ -94,7 +96,7 @@ function createOpenAIProvider(config: AppConfig): LLMProvider {
 
   return {
     name: `openai:${config.model}`,
-    async streamTurn({ instructions, history, tools, onTextDelta }): Promise<StreamTurnResult> {
+    async streamTurn({ instructions, history, tools, onTextDelta, signal }): Promise<StreamTurnResult> {
       const openAITools: OpenAI.Responses.FunctionTool[] = tools.map((t) => ({
         type: 'function',
         name: t.name,
@@ -110,12 +112,15 @@ function createOpenAIProvider(config: AppConfig): LLMProvider {
         tools: openAITools,
         stream: true,
         store: false,
-      });
+      },
+      signal ? { signal } : undefined
+      );
 
       let text = '';
       const toolCalls: ToolCallItem[] = [];
 
       for await (const event of stream) {
+        if (signal?.aborted) throw createAbortError();
         if (event.type === 'response.output_text.delta') {
           onTextDelta(event.delta);
           text += event.delta;
@@ -198,6 +203,7 @@ function createGeminiProvider(config: AppConfig): LLMProvider {
       tools,
       onTextDelta,
       onThinkingDelta,
+      signal,
     }): Promise<StreamTurnResult> {
       const functionDeclarations: FunctionDeclaration[] = tools.map((t) => ({
         name: t.name,
@@ -214,6 +220,7 @@ function createGeminiProvider(config: AppConfig): LLMProvider {
           thinkingConfig: {
             includeThoughts: true,
           },
+          ...(signal ? { abortSignal: signal } : {}),
         },
       });
 

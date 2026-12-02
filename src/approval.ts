@@ -10,7 +10,7 @@ export interface ApprovalRequest {
   readonly highRisk: boolean;
 }
 
-export type ApprovalHandler = (req: ApprovalRequest) => Promise<boolean>;
+export type ApprovalHandler = (req: ApprovalRequest, signal?: AbortSignal) => Promise<boolean>;
 
 const HIGH_RISK_PATTERNS: readonly RegExp[] = [
   /\brm\s+-[^\s]*r/i,
@@ -32,7 +32,7 @@ export function createTerminalApprover(rl: readline.Interface): ApprovalHandler 
   // 按工具名记录本会话“始终允许”，避免允许编辑文件时顺带放开了所有 Shell 命令
   const autoApprovedTools = new Set<ApprovalToolName>();
 
-  return async (req: ApprovalRequest): Promise<boolean> => {
+  return async (req: ApprovalRequest, signal?: AbortSignal): Promise<boolean> => {
     if (!req.highRisk && autoApprovedTools.has(req.toolName)) {
       console.log(ui.dim(`[自动放行 · ${req.toolName}] ${req.summary}`));
       return true;
@@ -51,7 +51,8 @@ export function createTerminalApprover(rl: readline.Interface): ApprovalHandler 
       : '允许执行吗？[y=同意 / N=拒绝(默认) / a=本会话同类自动放行] > ';
 
     while (true) {
-      const answer = (await rl.question(prompt)).trim().toLowerCase();
+      const raw = await (signal ? rl.question(prompt, { signal }) : rl.question(prompt));
+      const answer = raw.trim().toLowerCase();
 
       if (answer === '' || answer === 'n' || answer === 'no') {
         console.log(ui.red('[已拒绝]'));

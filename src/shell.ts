@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process'; // spawn(command, args, options);
+import { createAbortError } from './retry.ts';
 
 export interface ShellCommandResult {
   readonly exitCode: number | null;
@@ -38,16 +39,21 @@ export async function runShellCommand(
   command: string,
   cwd: string,
   timeoutMs: number = DEFAULT_TIMEOUT_MS,
+  abortSignal?: AbortSignal, // ← 新增
 ): Promise<ShellCommandResult> {
   const safeTimeout = Number.isFinite(timeoutMs)
     ? Math.min(MAX_TIMEOUT_MS, Math.max(MIN_TIMEOUT_MS, Math.floor(timeoutMs)))
     : DEFAULT_TIMEOUT_MS;
 
   return await new Promise<ShellCommandResult>((resolve, reject) => {
+    if (abortSignal?.aborted) { // ← 新增
+      reject(createAbortError('命令执行已取消'));
+      return;
+    }
+
     const child = spawn(command, {
       cwd,
       shell: true,
-      // stdin 必须 ignore：防子进程等待输入卡死或与主终端抢 stdin
       stdio: ['ignore', 'pipe', 'pipe'],
       detached: process.platform !== 'win32',
       windowsHide: true,
@@ -97,10 +103,25 @@ export async function runShellCommand(
       }
     }, safeTimeout);
 
+    // ← 新增：按 Ctrl+C 立刻杀子进程树并 reject AbortError
+    const onAbort = (): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (child.pid !== undefined) {
+        killProcessTree(child.pid);
+      } else {
+        child.kill('SIGKILL');
+      }
+      reject(createAbortError('命令执行被用户中断'));
+    };
+    abortSignal?.addEventListener('abort', onAbort, { once: true });
+
     child.on('error', (err) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      abortSignal?.removeEventListener('abort', onAbort); // ← 新增
       reject(err);
     });
 
@@ -108,6 +129,7 @@ export async function runShellCommand(
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      abortSignal?.removeEventListener('abort', onAbort); // ← 新增
       resolve({
         exitCode,
         signal,

@@ -3,6 +3,7 @@ import type { ApprovalHandler } from './approval.ts';
 import type { ChatMessage, LLMProvider, StreamTurnResult, ToolResultItem } from './llm.ts';
 import { compactHistory } from './context.ts';
 import { formatToolArgsPreview, ui } from './ui.ts';
+import { withRetry } from './retry.ts';
 
 export interface RunAgentOptions {
   readonly provider: LLMProvider;
@@ -11,12 +12,14 @@ export interface RunAgentOptions {
   readonly maxSteps?: number;
   readonly confirm?: ApprovalHandler;
   readonly maxHistoryChars?: number;
+  readonly signal?: AbortSignal;
 }
 
 export async function runAgentTurn(options: RunAgentOptions): Promise<void> {
-  const { provider, instructions, history, maxSteps = 20, maxHistoryChars, confirm } = options;
+  const { provider, instructions, history, maxSteps = 20, maxHistoryChars, confirm, signal } = options; // 看起来比较奇怪，是“对象解构赋值”的语法
 
   for (let step = 1; step <= maxSteps; step++) {
+    signal?.throwIfAborted();
     const compacted = compactHistory(
       history,
       maxHistoryChars !== undefined ? { maxChars: maxHistoryChars } : undefined,
@@ -29,40 +32,57 @@ export async function runAgentTurn(options: RunAgentOptions): Promise<void> {
 
     let inThinkingBlock = false;
     let hasPrintedPrefix = false;
+    let hasEmittedOutput = false;
 
     let turn: StreamTurnResult;
     try {
-      turn = await provider.streamTurn({
-        instructions,
-        history: compacted.messages,
-        tools: toolDefinitions,
-        onThinkingDelta: (delta) => {
-          if (!inThinkingBlock) {
-            process.stdout.write(ui.thinkingStart());
-            inThinkingBlock = true;
-          }
-          process.stdout.write(delta);
+      turn = await withRetry(
+        () =>
+          provider.streamTurn({
+            instructions,
+            history: compacted.messages,
+            tools: toolDefinitions,
+            ...(signal ? { signal } : {}),
+            onThinkingDelta: (delta) => {
+              hasEmittedOutput = true;
+              if (!inThinkingBlock) {
+                process.stdout.write(ui.thinkingStart());
+                inThinkingBlock = true;
+              }
+              process.stdout.write(delta);
+            },
+            onTextDelta: (delta) => {
+              hasEmittedOutput = true;
+              if (inThinkingBlock) {
+                process.stdout.write(ui.thinkingEnd());
+                inThinkingBlock = false;
+              }
+              if (!hasPrintedPrefix) {
+                process.stdout.write(ui.green('\nAI> '));
+                hasPrintedPrefix = true;
+              }
+              process.stdout.write(delta);
+            },
+          }),
+        {
+          ...(signal ? { signal } : {}),
+          canRetry: () => !hasEmittedOutput,
+          onRetry: ({ attempt, maxRetries, delayMs, reason }) => {
+            const sec = (delayMs / 1000).toFixed(1);
+            console.warn(
+              ui.yellow(`\n[网络波动] ${reason}，${sec}s 后进行第 ${attempt}/${maxRetries} 次重试...`),
+            );
+          },
         },
-        onTextDelta: (delta) => {
-          if (inThinkingBlock) {
-            process.stdout.write(ui.thinkingEnd());
-            inThinkingBlock = false;
-          }
-          if (!hasPrintedPrefix) {
-            process.stdout.write(ui.green('\nAI> '));
-            hasPrintedPrefix = true;
-          }
-          process.stdout.write(delta);
-        },
-      });
+      );
     } finally {
       if (inThinkingBlock) {
-        process.stdout.write('\x1b[0m\n');
+        process.stdout.write(ui.thinkingEnd());
       }
     }
 
     if (hasPrintedPrefix) {
-      process.stdout.write('\n');
+      process.stdout.write(ui.thinkingEnd());
     }
 
     if (turn.text || turn.toolCalls.length > 0) {
@@ -81,10 +101,11 @@ export async function runAgentTurn(options: RunAgentOptions): Promise<void> {
     // 串行执行工具调用，并把结果打包成一条 tool 消息写回 history
     const results: ToolResultItem[] = [];
     for (const call of turn.toolCalls) {
+      signal?.throwIfAborted();
       console.log(
         ui.cyan(`\n[步骤 ${step} · 调用工具] ${call.name}(${formatToolArgsPreview(call.arguments)})`),
       );
-      const output = await executeTool(call.name, call.arguments, confirm);
+      const output = await executeTool(call.name, call.arguments, confirm, signal);
       console.log(ui.dim(`[工具返回] 共 ${output.length} 字符`));
 
       results.push({

@@ -9,6 +9,7 @@ import {
 } from './approval.ts';
 import { truncateHeadTail } from './context.ts';
 import { formatDiffPreview } from './ui.ts';
+import { isAbortError } from './retry.ts';
 
 export const toolDefinitions: ToolSpec[] = [
   {
@@ -280,6 +281,7 @@ async function writeFileContent(
   filePath: string,
   content: string,
   confirm?: ApprovalHandler,
+  signal?: AbortSignal,
 ): Promise<string> {
   const targetFile = resolveSafePath(filePath, 'write');
 
@@ -295,12 +297,16 @@ async function writeFileContent(
   const action = previousContent !== null ? '覆写' : '创建';
   const diffPreview = formatDiffPreview(previousContent ?? '', content, 1);
 
-  const approved = await requestApproval(confirm, {
+  const approved = await requestApproval(
+    confirm, 
+    {
     toolName: 'write_file',
     summary: `${action}文件 ${filePath}`,
     details: `  内容规模: ${lineCount} 行 / ${byteCount} 字节\n${diffPreview}`,
     highRisk: false,
-  });
+    },
+    signal, 
+  );
   if (!approved) {
     return `用户拒绝执行 write_file (${filePath})。请停止此操作或询问用户意见。`;
   }
@@ -316,6 +322,7 @@ async function editFileContent(
   oldText: string,
   newText: string,
   confirm?: ApprovalHandler,
+  signal?: AbortSignal,
 ): Promise<string> {
   const targetFile = resolveSafePath(filePath, 'write');
   const rawContent = await fs.readFile(targetFile, 'utf-8');
@@ -365,12 +372,16 @@ async function editFileContent(
 
   const diffPreview = formatDiffPreview(normalizedOld, normalizedNew, startLine);
 
-  const approved = await requestApproval(confirm, {
+  const approved = await requestApproval(
+    confirm,
+    {
     toolName: 'edit_file',
     summary: `编辑文件 ${filePath}（第 ${startLine} 行起）`,
     details: `  变更范围: 原 ${oldLineCount} 行 -> 新 ${newLineCount} 行\n${diffPreview}`,
     highRisk: false,
-  });
+    },
+    signal, 
+  );
   if (!approved) {
     return `用户拒绝执行 edit_file (${filePath})。请停止此修改或询问用户意见。`;
   }
@@ -383,11 +394,12 @@ async function editFileContent(
 async function requestApproval(
   confirm: ApprovalHandler | undefined,
   req: ApprovalRequest,
+  signal?: AbortSignal,
 ): Promise<boolean> {
   if (!confirm) {
     return true;
   }
-  return await confirm(req);
+  return await confirm(req, signal);
 }
 
 function formatShellResult(command: string, result: ShellCommandResult): string {
@@ -421,7 +433,8 @@ function formatShellResult(command: string, result: ShellCommandResult): string 
 async function dispatchTool(
   name: string,
   args: Record<string, unknown>,
-  confirm?: ApprovalHandler,
+  confirm?: ApprovalHandler, 
+  signal?: AbortSignal,
 ): Promise<string> {
   if (name === 'list_dir') {
     const dirPath =
@@ -462,7 +475,7 @@ async function dispatchTool(
     if (typeof content !== 'string') {
       return '工具参数错误：write_file 必须提供字符串类型的 content';
     }
-    return await writeFileContent(filePath.trim(), content, confirm);
+    return await writeFileContent(filePath.trim(), content, confirm, signal);
   }
 
   if (name === 'edit_file') {
@@ -478,7 +491,7 @@ async function dispatchTool(
     if (typeof newText !== 'string') {
       return '工具参数错误：edit_file 必须提供字符串类型的 newText';
     }
-    return await editFileContent(filePath.trim(), oldText, newText, confirm);
+    return await editFileContent(filePath.trim(), oldText, newText, confirm, signal);
   }
 
   if (name === 'run_command') {
@@ -498,17 +511,21 @@ async function dispatchTool(
 
     const trimmedCommand = command.trim();
     const highRisk = isHighRiskCommand(trimmedCommand);
-    const approved = await requestApproval(confirm, {
+    const approved = await requestApproval(
+      confirm, 
+      {
       toolName: 'run_command',
       summary: `执行命令: ${trimmedCommand}`,
       details: `  工作目录: ${cwdInput}`,
       highRisk,
-    });
+      },
+      signal,
+    );
     if (!approved) {
       return `用户拒绝执行命令: ${trimmedCommand}。请勿擅自重试，先向用户询问下一步方案。`;
     }
 
-    const result = await runShellCommand(trimmedCommand, safeCwd, timeoutMs);
+    const result = await runShellCommand(trimmedCommand, safeCwd, timeoutMs, signal);
     return formatShellResult(trimmedCommand, result);
   }
 
@@ -519,6 +536,7 @@ export async function executeTool(
   name: string,
   rawArgs: string,
   confirm?: ApprovalHandler,
+  signal?: AbortSignal,
 ): Promise<string> {
   let args: Record<string, unknown>;
   try {
@@ -533,9 +551,12 @@ export async function executeTool(
   }
 
   try {
-    const output = await dispatchTool(name, args, confirm);
+    const output = await dispatchTool(name, args, confirm, signal); // ← 补上 signal
     return truncateHeadTail(output, MAX_TOOL_OUTPUT_CHARS);
   } catch (error: unknown) {
+    if (isAbortError(error)) { // ← 挪到这里！
+      throw error;
+    }
     const msg = error instanceof Error ? error.message : String(error);
     return `工具执行失败：${msg}`;
   }
