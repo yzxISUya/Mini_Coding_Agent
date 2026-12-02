@@ -4,7 +4,8 @@
   "description": "",
   "scripts": {
     "dev": "node --env-file-if-exists=.env src/index.ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/*.test.ts"
   },
   "keywords": [],
   "author": "",
