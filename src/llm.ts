@@ -228,6 +228,7 @@ function createGeminiProvider(config: AppConfig): LLMProvider {
       const toolCalls: ToolCallItem[] = [];
 
       for await (const chunk of stream) {
+        if (signal?.aborted) throw createAbortError();
         const parts = chunk.candidates?.[0]?.content?.parts ?? [];
         for (const part of parts) {
           if (part.thought) {

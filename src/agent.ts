@@ -82,7 +82,7 @@ export async function runAgentTurn(options: RunAgentOptions): Promise<void> {
     }
 
     if (hasPrintedPrefix) {
-      process.stdout.write(ui.thinkingEnd());
+      process.stdout.write('\n');
     }
 
     if (turn.text || turn.toolCalls.length > 0) {
