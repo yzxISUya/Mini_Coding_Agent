@@ -4,7 +4,8 @@ import { createLLMProvider, type ChatMessage } from './llm.ts';
 import { loadConfig} from './config.ts';
 import { runAgentTurn } from './agent.ts';
 import { createTerminalApprover } from './approval.ts';
-import { buildSystemPrompt } from './context.ts';
+import { buildSystemPrompt, getHistoryStats } from './context.ts';
+import { formatHelpText, parseSlashCommand } from './command.ts';
 import { isAbortError } from './retry.ts';
 import { ui } from './ui.ts';
 
@@ -17,7 +18,7 @@ const rl = readline.createInterface({ input: stdin, output: stdout });
 const confirm = createTerminalApprover(rl);
 
 const ruleInfo = loadedRuleFile ? `, rules=${loadedRuleFile}` : '';
-console.log(`对话已开始 [${provider.name}${ruleInfo}]，输入 /exit 退出。`);
+console.log(`对话已开始 [${provider.name}${ruleInfo}]，输入 /help 查看命令，/status 查看状态，/clear 清空会话，/exit 退出。`);
 
 let activeTurnController: AbortController | null = null;
 let lastSigintAt = 0;
@@ -63,8 +64,30 @@ try {
     if (!userInput) {
       continue; // 直接按回车就跳过，不发空请求
     }
-    if (userInput === '/exit' || userInput === 'exit') {
-      break;
+    const slashCommand = parseSlashCommand(userInput);
+    if (slashCommand) {
+      if (slashCommand.name === 'exit') {
+        break;
+      }
+      switch (slashCommand.name) {
+        case 'clear':
+          history.length = 0;
+          console.log(ui.cyan('[已清空当前会话历史]'));
+          break;
+        case 'status': {
+          const stats = getHistoryStats(history);
+          console.log(
+            ui.cyan(
+              `[当前会话状态] 消息条数: ${stats.messageCount}，估算字符数: ${stats.estimatedChars}，工具调用次数: ${stats.toolCallCount}`,
+            ),
+          );
+          break;
+        }
+        case 'help':
+          console.log(ui.cyan(formatHelpText()));
+          break;
+      }
+      continue;
     }
     const savedHistoryLength = history.length;
     history.push({ role: 'user', content: userInput });

@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { compactHistory, truncateHeadTail } from '../src/context.ts';
+import { compactHistory, getHistoryStats, truncateHeadTail } from '../src/context.ts';
 import type { ChatMessage } from '../src/llm.ts';
 
 /**
@@ -168,5 +168,44 @@ describe('compactHistory 两阶段上下文压缩', () => {
     const lastMsg = res.messages[res.messages.length - 1];
     assert.equal(lastMsg?.role, 'tool');
     assert.equal(lastMsg.results[0]?.callId, 'step3');
+  });
+});
+
+describe('getHistoryStats 会话历史统计', () => {
+  it('空历史时各项统计均为 0', () => {
+    assert.deepEqual(getHistoryStats([]), {
+      messageCount: 0,
+      estimatedChars: 0,
+      toolCallCount: 0,
+    });
+  });
+
+  it('正确统计消息条数、估算字符数和工具调用次数（含单次与并行调用）', () => {
+    const history: ChatMessage[] = [
+      { role: 'user', content: '查看项目' }, // 4
+      {
+        role: 'assistant',
+        content: '好的', // 2
+        toolCalls: [
+          { id: 'c1', name: 'list_dir', arguments: '{}' }, // 8 + 2 = 10
+          { id: 'c2', name: 'read_file', arguments: '{"filePath":"a.ts"}' }, // 9 + 19 = 28
+        ],
+      },
+      {
+        role: 'tool',
+        results: [
+          { callId: 'c1', name: 'list_dir', output: 'src/' }, // 8 + 4 = 12
+          { callId: 'c2', name: 'read_file', output: 'export {}' }, // 9 + 9 = 18
+        ],
+      },
+      ...makeToolPair('c3', 'search_text', 'match'), // (11 + 2) + (11 + 5) = 29
+      { role: 'assistant', content: '完成了' }, // 3
+    ];
+
+    assert.deepEqual(getHistoryStats(history), {
+      messageCount: 6,
+      estimatedChars: 4 + 2 + 10 + 28 + 12 + 18 + 29 + 3,
+      toolCallCount: 3,
+    });
   });
 });

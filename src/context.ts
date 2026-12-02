@@ -111,8 +111,8 @@ export interface CompactHistoryResult {
   readonly droppedUnitCount: number;
 }
 
-const DEFAULT_MAX_HISTORY_CHARS = 60_000;
-const DEFAULT_KEEP_RECENT_TOOL_MESSAGES = 4;
+const DEFAULT_MAX_HISTORY_CHARS = 100_000;
+const DEFAULT_KEEP_RECENT_TOOL_MESSAGES = 6;
 const DEFAULT_MASKED_TOOL_THRESHOLD = 200;
 
 function estimateMessageChars(msg: ChatMessage): number {
@@ -139,6 +139,29 @@ function estimateTotalChars(messages: readonly ChatMessage[]): number {
     total += estimateMessageChars(msg);
   }
   return total;
+}
+
+export interface HistoryStats {
+  readonly messageCount: number;
+  readonly estimatedChars: number;
+  readonly toolCallCount: number;
+}
+
+/**
+ * 统计当前会话历史的消息条数、估算字符数和工具调用次数。
+ */
+export function getHistoryStats(history: readonly ChatMessage[]): HistoryStats {
+  let toolCallCount = 0;
+  for (const msg of history) {
+    if (msg.role === 'assistant' && msg.toolCalls) {
+      toolCallCount += msg.toolCalls.length;
+    }
+  }
+  return {
+    messageCount: history.length,
+    estimatedChars: estimateTotalChars(history),
+    toolCallCount,
+  };
 }
 
 /**
